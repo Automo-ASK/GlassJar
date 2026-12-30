@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.errors import NotFoundError
 from app.core.rate_limit import limiter
 from app.database import get_db
 from app.models import Collection
@@ -62,7 +63,9 @@ async def public_pay(
 
 
 def _public_payment_out(db: Session, payment) -> PublicPaymentOut:
-    collection = db.get(Collection, payment.collection_id)
+    collection = (
+        db.get(Collection, payment.collection_id) if payment.collection_id else None
+    )
     return PublicPaymentOut(
         payment_reference=payment.payment_reference,
         status=payment.status,
@@ -89,13 +92,18 @@ async def submit_payment_form(
     request: Request, payment_reference: str, body: PaymentFormIn, db: Session = Depends(get_db)
 ):
     payment = payments_service.get_payment_by_reference(db, payment_reference)
+    if payment.collection_id is None:
+        raise NotFoundError("This payment has no form")
     collection = db.get(Collection, payment.collection_id)
     payment = payments_service.submit_payment_form(db, payment, collection, body.values)
     return _public_payment_out(db, payment)
 
 
 @router.post("/payments/{payment_reference}/sync", response_model=PublicPaymentOut)
-async def public_payment_sync(payment_reference: str, db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+async def public_payment_sync(
+    request: Request, payment_reference: str, db: Session = Depends(get_db)
+):
     """Called by the payment-return page so a guest's payment reflects
     immediately even when the webhook is delayed."""
     payment = payments_service.get_payment_by_reference(db, payment_reference)

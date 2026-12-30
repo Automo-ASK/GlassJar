@@ -21,7 +21,15 @@ services:
       - key: SECRET_KEY
         generateValue: true
 
-      ## ── Monnify ──
+      ## ── Paystack (payments in, expense payouts) ──
+      ## Test and live modes use different keys. Set the webhook URL on the
+      ## Paystack dashboard to https://<this service>/webhooks/paystack
+      - key: PAYSTACK_SECRET_KEY
+        sync: false        # enter in Render dashboard — never commit
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false        # optional
+
+      ## ── Monnify (community reserved accounts only) ──
       ## ⚠️  Currently pointing at the SANDBOX. Change MONNIFY_BASE_URL to
       ##     https://api.monnify.com and swap in production credentials when
       ##     you go live.  Do NOT flip this switch on the sandbox contract code.

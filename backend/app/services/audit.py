@@ -8,7 +8,7 @@ from app.models import AuditLog
 def log(
     db: Session,
     *,
-    community_id: int,
+    community_id: Optional[int] = None,
     actor_user_id: Optional[int],
     action: str,
     entity_type: str,

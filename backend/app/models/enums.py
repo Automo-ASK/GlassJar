@@ -41,6 +41,27 @@ class ExpenseStatus(str, enum.Enum):
     FAILED = "failed"
 
 
+class EventStatus(str, enum.Enum):
+    ACTIVE = "active"
+    CLOSED = "closed"  # sales stopped; tickets still valid at the door
+    CANCELLED = "cancelled"
+
+
+class TicketOrderStatus(str, enum.Enum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    # Money arrived but there was no seat left to give (or the event was
+    # cancelled) — an organiser has to issue anyway or refund.
+    NEEDS_REVIEW = "needs_review"
+    REFUNDED = "refunded"
+    FAILED = "failed"  # checkout never started, so nothing is owed
+
+
+class TicketStatus(str, enum.Enum):
+    VALID = "valid"
+    VOID = "void"
+
+
 class LedgerEntryType(str, enum.Enum):
     CREDIT = "credit"
     DEBIT = "debit"

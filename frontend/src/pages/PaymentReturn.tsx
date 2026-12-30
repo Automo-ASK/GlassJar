@@ -2,7 +2,7 @@ import { useEffect, useState, useRef, useCallback } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import { CheckCircle, AlertTriangle, Copy, Check, Building2, RefreshCw } from 'lucide-react'
 import Button from '../components/ui/Button'
-import { getPublicPayment, submitPaymentForm } from '../lib/api'
+import { getPublicPayment, syncPublicPayment, submitPaymentForm } from '../lib/api'
 import type { CustomFieldDef, PublicPayment } from '../lib/types'
 
 function fmt(n: number) {
@@ -119,7 +119,13 @@ export default function PaymentReturn() {
   const handleCheckNow = async () => {
     setCheckingNow(true)
     setHasCheckedOnce(true)
-    await checkStatus()
+    try {
+      const pay = await syncPublicPayment(reference)
+      setPayment(pay)
+      if (pay.status === 'paid') handleConfirmed(pay)
+    } catch {
+      // the background polling carries on
+    }
     setCheckingNow(false)
   }
 

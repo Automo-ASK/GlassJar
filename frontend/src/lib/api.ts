@@ -5,6 +5,8 @@ import type {
   MemberRole, ManualChannel, ActiveCollectionSummary, ReservedAccount,
   PublicCollection, PublicPayment, CustomFieldDef, CollectionResponses,
   Bank, PayInitResponse, AccountLookup,
+  ManagedEvent, EventInput, EventStatus, TicketOrder, CheckInResult,
+  PublicEvent, PublicOrder, EventPayout,
 } from './types'
 
 const BASE_URL =
@@ -315,6 +317,103 @@ export async function submitPaymentForm(
 
 export async function getTransparencyReport(collectionId: number): Promise<TransparencyReport> {
   return req<TransparencyReport>(`/collections/${collectionId}/transparency`, {}, true)
+}
+
+// ── Events & ticketing ────────────────────────────────────────────────────────
+
+export async function getEvents(): Promise<ManagedEvent[]> {
+  return req<ManagedEvent[]>('/events')
+}
+
+export async function getEvent(eventId: number): Promise<ManagedEvent> {
+  return req<ManagedEvent>(`/events/${eventId}`)
+}
+
+export async function createEvent(data: EventInput): Promise<ManagedEvent> {
+  return req<ManagedEvent>('/events', {
+    method: 'POST', body: JSON.stringify(data),
+  })
+}
+
+export async function updateEvent(eventId: number, data: EventInput): Promise<ManagedEvent> {
+  return req<ManagedEvent>(`/events/${eventId}`, {
+    method: 'PUT', body: JSON.stringify(data),
+  })
+}
+
+export async function setEventStatus(eventId: number, status: EventStatus): Promise<ManagedEvent> {
+  return req<ManagedEvent>(`/events/${eventId}/status`, {
+    method: 'PATCH', body: JSON.stringify({ status }),
+  })
+}
+
+export async function getEventOrders(eventId: number): Promise<TicketOrder[]> {
+  return req<TicketOrder[]>(`/events/${eventId}/orders`)
+}
+
+export async function issueTicketOrder(eventId: number, orderId: number): Promise<TicketOrder> {
+  return req<TicketOrder>(`/events/${eventId}/orders/${orderId}/issue`, { method: 'POST' })
+}
+
+export async function refundTicketOrder(eventId: number, orderId: number, note?: string): Promise<TicketOrder> {
+  return req<TicketOrder>(`/events/${eventId}/orders/${orderId}/refund`, {
+    method: 'POST', body: JSON.stringify({ note: note || null }),
+  })
+}
+
+export async function checkInTicket(eventId: number, code: string): Promise<CheckInResult> {
+  return req<CheckInResult>(`/events/${eventId}/check-in`, {
+    method: 'POST', body: JSON.stringify({ code }),
+  })
+}
+
+export async function getEventPayouts(eventId: number): Promise<EventPayout[]> {
+  return req<EventPayout[]>(`/events/${eventId}/payouts`)
+}
+
+export async function withdrawEventMoney(
+  eventId: number,
+  data: {
+    amount: number
+    destination_bank_name: string
+    destination_bank_code: string
+    destination_account_number: string
+    destination_account_name: string
+  },
+): Promise<EventPayout> {
+  return req<EventPayout>(`/events/${eventId}/payouts`, { method: 'POST', body: JSON.stringify(data) })
+}
+
+export async function retryEventPayout(eventId: number, payoutId: number): Promise<EventPayout> {
+  return req<EventPayout>(`/events/${eventId}/payouts/${payoutId}/retry`, { method: 'POST' })
+}
+
+export async function getPublicEvent(shareToken: string): Promise<PublicEvent> {
+  return req<PublicEvent>(`/public/events/${shareToken}`, {}, true)
+}
+
+export async function orderTickets(
+  shareToken: string,
+  data: {
+    ticket_type_id: number
+    quantity: number
+    buyer_name: string
+    buyer_email: string
+    buyer_phone?: string
+  },
+): Promise<PublicOrder> {
+  return req<PublicOrder>(`/public/events/${shareToken}/orders`, {
+    method: 'POST', body: JSON.stringify(data),
+  }, true)
+}
+
+export async function getPublicOrder(orderToken: string): Promise<PublicOrder> {
+  return req<PublicOrder>(`/public/orders/${orderToken}`, {}, true)
+}
+
+// Asks Paystack right now, for when the confirmation is slow to arrive.
+export async function syncPublicOrder(orderToken: string): Promise<PublicOrder> {
+  return req<PublicOrder>(`/public/orders/${orderToken}/sync`, { method: 'POST' }, true)
 }
 
 // ── Expenses ──────────────────────────────────────────────────────────────────

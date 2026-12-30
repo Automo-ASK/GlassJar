@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 
@@ -19,6 +20,11 @@ import CreateCollection from './pages/CreateCollection'
 import CollectionDetail from './pages/CollectionDetail'
 import PaymentReturn from './pages/PaymentReturn'
 import PublicPay from './pages/PublicPay'
+import Events from './pages/Events'
+import EventEditor from './pages/EventEditor'
+import EventDetail from './pages/EventDetail'
+import PublicEvent from './pages/PublicEvent'
+import TicketOrder from './pages/TicketOrder'
 import Expenses from './pages/Expenses'
 import CreateExpense from './pages/CreateExpense'
 import ExpenseApproval from './pages/ExpenseApproval'
@@ -30,6 +36,9 @@ import TreasuryAssistant from './pages/TreasuryAssistant'
 import ProtectedRoute from './components/ProtectedRoute'
 import AppLayout from './components/AppLayout'
 import LoadingState from './components/ui/LoadingState'
+
+// Pulls in the QR decoder, which only door staff need.
+const EventCheckIn = lazy(() => import('./pages/EventCheckIn'))
 
 function RootRedirect() {
   const { user, loading } = useAuth()
@@ -56,6 +65,10 @@ function AppRoutes() {
       {/* Public guest payment page — pick your name, pay, no account */}
       <Route path="/pay/:shareToken" element={<PublicPay />} />
 
+      {/* Public event page and the buyer's ticket page */}
+      <Route path="/e/:shareToken" element={<PublicEvent />} />
+      <Route path="/tickets/:orderToken" element={<TicketOrder />} />
+
       {/* Protected app */}
       <Route element={<ProtectedRoute />}>
         {/* Community-less screens (no sidebar community nav) */}
@@ -75,6 +88,18 @@ function AppRoutes() {
           <Route path="expenses/create" element={<CreateExpense />} />
           <Route path="ledger" element={<Ledger />} />
           <Route path="assistant" element={<TreasuryAssistant />} />
+        </Route>
+
+        {/* Events: a separate product from communities */}
+        <Route path="/events" element={<AppLayout />}>
+          <Route index element={<Events />} />
+          <Route path="create" element={<EventEditor />} />
+          <Route path=":eventId" element={<EventDetail />} />
+          <Route path=":eventId/edit" element={<EventEditor />} />
+          <Route
+            path=":eventId/check-in"
+            element={<Suspense fallback={<LoadingState />}><EventCheckIn /></Suspense>}
+          />
         </Route>
 
         {/* Collection & expense detail — still protected but outside community path */}

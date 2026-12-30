@@ -18,6 +18,8 @@ from app.routers.assistant import router as assistant_router
 from app.routers.auth import router as auth_router
 from app.routers.collections import router as collections_router
 from app.routers.communities import router as communities_router
+from app.routers.events import public_router as public_events_router
+from app.routers.events import router as events_router
 from app.routers.expenses import router as expenses_router
 from app.routers.meta import router as meta_router
 from app.routers.payments import router as payments_router
@@ -80,6 +82,8 @@ app.include_router(communities_router)
 app.include_router(collections_router)
 app.include_router(payments_router)
 app.include_router(public_router)
+app.include_router(events_router)
+app.include_router(public_events_router)
 app.include_router(webhooks_router)
 app.include_router(expenses_router)
 app.include_router(meta_router)

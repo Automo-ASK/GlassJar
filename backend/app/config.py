@@ -24,26 +24,13 @@ class Settings(BaseSettings):
     # collecting payments.
     monnify_wallet_account_number: str = ""
 
-    # Flutterwave v4 (OAuth2 client-credentials) — the active payment rail.
-    flutterwave_client_id: str = ""
-    flutterwave_client_secret: str = ""
-    flutterwave_encryption_key: str = ""
-    # Set on the Flutterwave dashboard under Webhooks — used to verify the
-    # flutterwave-signature header on incoming webhook deliveries.
-    flutterwave_webhook_secret_hash: str = ""
-    flutterwave_idp_url: str = (
-        "https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token"
-    )
-    flutterwave_base_url: str = "https://f4bexperience.flutterwave.com"
-    # When set, outbound Flutterwave API calls are routed through an external
-    # relay (see flutterwave-relay/) so they exit from a whitelisted IP. Leave
-    # blank to call Flutterwave directly.
-    flutterwave_relay_secret: str = ""
-    # Optional: pin virtual-account creation to a specific partner bank code
-    # instead of letting Flutterwave auto-assign one. Leave blank for
-    # auto-assignment. Set this if your auto-assigned bank is having issues
-    # (e.g. an outage) and support gives you a working bank code to use.
-    flutterwave_preferred_bank_code: str = ""
+    # Paystack, the active payment rail. Test and live modes have separate
+    # keys (sk_test_… / sk_live_…).
+    paystack_secret_key: str = ""
+    # Webhook signing secret (whsec_…). Optional while Paystack still sends
+    # the older signature, which is checked with the secret key instead.
+    paystack_webhook_secret: str = ""
+    paystack_base_url: str = "https://api.paystack.co"
 
     nvidia_api_key: str = ""
 

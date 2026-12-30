@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import decode_token
 from app.database import get_db
-from app.models import Collection, Expense, Member, MemberRole, RevokedToken, User
+from app.models import Collection, Event, Expense, Member, MemberRole, RevokedToken, User
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
@@ -88,6 +88,19 @@ def get_collection_context(
         raise HTTPException(status_code=404, detail="Collection not found")
     membership = _membership_or_403(db, collection.community_id, current_user.id)
     return collection, membership
+
+
+def get_own_event(
+    event_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Event:
+    """An event is managed only by the user who created it. Anyone else gets
+    the same 404 as for an event that doesn't exist."""
+    event = db.get(Event, event_id)
+    if event is None or event.created_by != current_user.id:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event
 
 
 def get_expense_context(

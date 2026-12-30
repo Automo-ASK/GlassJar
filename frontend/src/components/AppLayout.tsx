@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom'
+import { Link, Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom'
 import {
-  LayoutDashboard, Users, Wallet, Receipt, BookOpen,
-  Sparkles, LogOut, Menu, X, ChevronLeft,
+  LayoutDashboard, Plus, Users, Wallet, Receipt, BookOpen,
+  Sparkles, CalendarDays, LogOut, Menu, X, ChevronLeft,
 } from 'lucide-react'
 import { useAuth } from '../contexts/AuthContext'
 import Logo from './Logo'
@@ -53,6 +53,7 @@ export default function AppLayout() {
   const { pathname } = useLocation()
   const communityMatch = pathname.match(/^\/communities\/(\d+)/)
   const communityId = communityMatch ? communityMatch[1] : undefined
+  const inEvents = pathname.startsWith('/events')
   const [mobileOpen, setMobileOpen] = useState(false)
 
   const handleLogout = () => {
@@ -92,6 +93,25 @@ export default function AppLayout() {
         </button>
       </div>
 
+      <div className="grid shrink-0 grid-cols-2 border-b-2 border-ink-900">
+        {[
+          { to: '/communities', label: 'Communities', active: !inEvents },
+          { to: '/events', label: 'Events', active: inEvents },
+        ].map(({ to, label, active }, i) => (
+          <Link
+            key={to}
+            to={to}
+            aria-current={active ? 'true' : undefined}
+            onClick={() => setMobileOpen(false)}
+            className={`py-2.5 text-center font-mono text-[11px] uppercase tracking-[0.08em] ${
+              i ? 'border-l-2 border-ink-900' : ''
+            } ${active ? 'bg-gold-400 font-bold text-ink-900' : 'text-ink-500 hover:text-rose-600'}`}
+          >
+            {label}
+          </Link>
+        ))}
+      </div>
+
       {communityId && (
         <NavLink
           to="/communities"
@@ -104,7 +124,13 @@ export default function AppLayout() {
       )}
 
       <nav className="flex flex-1 flex-col gap-1 p-2">
-        {!communityId && (
+        {inEvents && (
+          <>
+            <NavItem to="/events" icon={CalendarDays} label="My events" onClick={() => setMobileOpen(false)} />
+            <NavItem to="/events/create" icon={Plus} label="New event" onClick={() => setMobileOpen(false)} />
+          </>
+        )}
+        {!inEvents && !communityId && (
           <NavItem
             to="/communities"
             icon={LayoutDashboard}

@@ -8,6 +8,7 @@ const NAV_LINKS = [
   { label: 'Features', href: '#features' },
   { label: 'How it works', href: '#dashboard' },
   { label: 'Start', href: '#about' },
+  { label: 'Events', href: '/events' },
 ]
 
 export default function Navbar() {

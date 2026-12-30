@@ -6,24 +6,24 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.services import payments as payments_service
-from app.services.flutterwave import flutterwave_service
 from app.services.monnify import MonnifyService
+from app.services.paystack import paystack_service
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 
-@router.post("/flutterwave", status_code=status.HTTP_200_OK)
-async def flutterwave_webhook(request: Request, db: Session = Depends(get_db)):
+@router.post("/paystack", status_code=status.HTTP_200_OK)
+async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     raw_body = await request.body()
 
-    signature = request.headers.get("flutterwave-signature")
-    if not signature or not flutterwave_service.verify_webhook_signature(raw_body, signature):
-        logger.warning(
-            "flutterwave webhook signature mismatch: body_len=%d headers=%s",
-            len(raw_body), dict(request.headers),
-        )
+    if not paystack_service.verify_webhook(
+        raw_body,
+        request.headers.get("paystack-signature"),
+        request.headers.get("x-paystack-signature"),
+    ):
+        logger.warning("paystack webhook signature mismatch: body_len=%d", len(raw_body))
         raise HTTPException(status_code=400, detail="Invalid webhook signature")
 
     try:
@@ -31,15 +31,15 @@ async def flutterwave_webhook(request: Request, db: Session = Depends(get_db)):
     except (json.JSONDecodeError, UnicodeDecodeError):
         return {"status": "invalid_json"}
 
-    outcome = await payments_service.handle_webhook(db, payload, raw_body)
-    logger.info("flutterwave webhook outcome: %s", outcome)
+    outcome = payments_service.handle_webhook(db, payload)
+    logger.info("paystack webhook outcome: %s", outcome)
     return {"status": outcome}
 
 
 @router.post("/monnify", status_code=status.HTTP_200_OK)
 async def monnify_webhook(request: Request, db: Session = Depends(get_db)):
     """Dormant — kept only so a rollback to Monnify doesn't need this route
-    re-added. Flutterwave (above) is the active payment rail."""
+    re-added. Paystack (above) is the active payment rail."""
     raw_body = await request.body()
 
     signature = request.headers.get("monnify-signature")
