@@ -4,12 +4,16 @@ from app.models.community import Community, Member
 from app.models.enums import (
     CollectionStatus,
     EntryStatus,
+    EventStatus,
     ExpenseStatus,
     LedgerEntryType,
     MemberRole,
     PaymentChannel,
     PaymentStatus,
+    TicketOrderStatus,
+    TicketStatus,
 )
+from app.models.event import Event, EventPayout, Ticket, TicketOrder, TicketType
 from app.models.expense import Expense
 from app.models.ledger import LedgerEntry
 from app.models.payment import Payment, WebhookEvent
@@ -23,6 +27,9 @@ __all__ = [
     "CollectionStatus",
     "Community",
     "EntryStatus",
+    "Event",
+    "EventPayout",
+    "EventStatus",
     "Expense",
     "ExpenseStatus",
     "LedgerEntry",
@@ -33,6 +40,11 @@ __all__ = [
     "PaymentChannel",
     "PaymentStatus",
     "RevokedToken",
+    "Ticket",
+    "TicketOrder",
+    "TicketOrderStatus",
+    "TicketStatus",
+    "TicketType",
     "User",
     "WebhookEvent",
 ]

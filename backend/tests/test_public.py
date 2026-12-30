@@ -4,7 +4,7 @@ from tests.conftest import (
     get_balance,
     register,
 )
-from tests.test_payments import mock_init, mock_verify
+from tests.test_payments import mock_verify
 
 
 def setup_shared_collection(client):
@@ -44,16 +44,16 @@ def test_public_collection_page_requires_no_auth(client):
     assert client.get("/public/collections/not-a-token").status_code == 404
 
 
-def test_public_pay_initiates_checkout(client, monnify_mock):
+def test_public_pay_returns_a_bank_account(client, paystack):
     rep, _, collection = setup_shared_collection(client)
 
-    mock_init(monnify_mock)
     resp = client.post(
         f"/public/collections/{collection['share_token']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
     )
     assert resp.status_code == 201, resp.text
-    assert resp.json()["checkout_url"]
+    assert resp.json()["va_account_number"] == "9912345678"
+    assert resp.json()["va_amount"] == 1000
 
 
 def test_public_pay_rejected_when_collection_closed(client):
@@ -67,10 +67,9 @@ def test_public_pay_rejected_when_collection_closed(client):
     assert resp.status_code == 400
 
 
-def test_public_payment_status_and_sync(client, monnify_mock):
+def test_public_payment_status_and_sync(client, paystack):
     rep, community, collection = setup_shared_collection(client)
 
-    mock_init(monnify_mock)
     pay = client.post(
         f"/public/collections/{collection['share_token']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
@@ -81,7 +80,7 @@ def test_public_payment_status_and_sync(client, monnify_mock):
     assert resp.status_code == 200
     assert resp.json()["status"] == "pending"
 
-    mock_verify(monnify_mock)
+    mock_verify(paystack, ref)
     resp = client.post(f"/public/payments/{ref}/sync")
     assert resp.status_code == 200
     assert resp.json()["status"] == "paid"
@@ -101,10 +100,9 @@ def test_public_collection_exposes_custom_fields(client):
     assert [f["key"] for f in fields] == ["phone", "tshirt_size"]
 
 
-def test_payment_form_requires_required_fields(client, monnify_mock):
+def test_payment_form_requires_required_fields(client, paystack):
     rep, _, collection = setup_collection_with_custom_fields(client)
 
-    mock_init(monnify_mock)
     pay = client.post(
         f"/public/collections/{collection['share_token']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
@@ -138,10 +136,9 @@ def test_payment_form_requires_required_fields(client, monnify_mock):
     assert resp.json()["form_submitted"] is True
 
 
-def test_collection_responses_visible_to_manager_only(client, monnify_mock):
+def test_collection_responses_visible_to_manager_only(client, paystack):
     rep, _, collection = setup_collection_with_custom_fields(client)
 
-    mock_init(monnify_mock)
     pay = client.post(
         f"/public/collections/{collection['share_token']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
@@ -151,7 +148,7 @@ def test_collection_responses_visible_to_manager_only(client, monnify_mock):
         f"/public/payments/{ref}/form",
         json={"values": {"phone": "08012345678", "tshirt_size": "M"}},
     )
-    mock_verify(monnify_mock)
+    mock_verify(paystack, ref)
     client.post(f"/public/payments/{ref}/sync")
 
     resp = client.get(f"/collections/{collection['id']}/responses", headers=rep)

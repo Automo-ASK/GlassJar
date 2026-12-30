@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import uuid4
@@ -20,16 +20,31 @@ from app.models import (
     CollectionEntry,
     CollectionStatus,
     EntryStatus,
+    Event,
     Member,
     Payment,
     PaymentChannel,
     PaymentStatus,
+    TicketOrder,
     User,
     WebhookEvent,
 )
 from app.schemas.payments import ManualMarkIn
-from app.services import audit, expenses as expenses_service, ledger
-from app.services.flutterwave import FlutterwaveError, flutterwave_service
+from app.services import (
+    audit,
+    event_payouts,
+    events as events_service,
+    expenses as expenses_service,
+    ledger,
+    payouts,
+)
+from app.services.paystack import (
+    ACCOUNT_LIFETIME,
+    PaystackError,
+    amount_with_fee,
+    from_kobo,
+    paystack_service,
+)
 
 
 def _now() -> datetime:
@@ -79,24 +94,31 @@ def submit_payment_form(
 
 # ── Checkout initiation ───────────────────────────────────────────────────────
 #
-# Collection is via a Flutterwave dynamic virtual account: the payer transfers
-# directly to a one-time account/bank number instead of being redirected to a
-# hosted checkout page. `charge.completed` webhook confirms it, keyed by our
-# payment_reference. No BVN, no card fields collected by us.
+# Paystack opens a one-time bank account for each payment and the payer
+# transfers to it directly, so there is no hosted checkout page and we never
+# see card details. The `charge.success` webhook confirms it, keyed by our
+# payment_reference; `sync_payment` can ask Paystack directly if that's late.
 
 async def _create_virtual_account_payment(
     db: Session,
     *,
-    collection: Collection,
+    title: str,
     amount: Decimal,
     reference: str,
     customer_email: str,
     customer_name: str,
     payer_email: Optional[str],
+    collection: Optional[Collection] = None,
     entry: Optional[CollectionEntry] = None,
+    ticket_order: Optional[TicketOrder] = None,
+    charge_amount: Optional[Decimal] = None,
 ) -> Payment:
+    """`amount` is what the organiser keeps. `charge_amount` is what the
+    payer sends, when that also covers the gateway's fee."""
+    charge_amount = charge_amount or amount
     payment = Payment(
-        collection_id=collection.id,
+        collection_id=collection.id if collection else None,
+        ticket_order_id=ticket_order.id if ticket_order else None,
         entry_id=entry.id if entry else None,
         member_id=entry.member_id if entry else None,
         amount=amount,
@@ -108,48 +130,45 @@ async def _create_virtual_account_payment(
     db.add(payment)
     db.flush()
 
-    existing_customer_id = (
-        db.query(Payment.flw_customer_id)
-        .filter(
-            Payment.payer_email == customer_email,
-            Payment.flw_customer_id.isnot(None),
-        )
-        .order_by(Payment.id.desc())
-        .limit(1)
-        .scalar()
-    )
-
     try:
-        if existing_customer_id:
-            customer_id = existing_customer_id
-        else:
-            customer = await flutterwave_service.create_customer(customer_email, customer_name)
-            customer_id = customer["id"]
-        account = await flutterwave_service.create_virtual_account(
-            reference=payment.payment_reference,
-            amount=amount,
-            customer_id=customer_id,
-            narration=f"{collection.title} - {customer_name}",
+        account = await paystack_service.create_transfer_charge(
+            reference=reference,
+            amount=charge_amount,
+            email=customer_email,
+            metadata={"paid_for": title, "payer_name": customer_name},
         )
-    except FlutterwaveError as e:
+    except PaystackError as e:
         db.rollback()
         raise GatewayError(f"Payment gateway error: {e.message}")
 
-    payment.flw_customer_id = customer_id
-    payment.flw_virtual_account_id = account.get("id")
-    payment.va_account_number = account.get("account_number")
-    payment.va_bank_name = account.get("account_bank_name")
-    va_amount = account.get("amount")
-    payment.va_amount = Decimal(str(va_amount)) if va_amount is not None else amount
-    expiry_iso = account.get("account_expiration_datetime")
-    if expiry_iso:
-        try:
-            payment.va_expires_at = datetime.fromisoformat(expiry_iso.replace("Z", "+00:00"))
-        except ValueError:
-            pass
+    payment.va_account_number = account["account_number"]
+    payment.va_bank_name = (account.get("bank") or {}).get("name")
+    payment.va_amount = charge_amount
+    payment.va_expires_at = _parse_time(account.get("account_expires_at")) or (
+        _now() + ACCOUNT_LIFETIME
+    )
     db.commit()
     db.refresh(payment)
     return payment
+
+
+def _parse_time(value: Optional[str]) -> Optional[datetime]:
+    try:
+        parsed = datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _still_payable(payment: Payment) -> bool:
+    """Whether the payer can still transfer to this payment's account. A dead
+    account must not be handed out again."""
+    if not payment.va_account_number or payment.va_expires_at is None:
+        return False
+    expires_at = payment.va_expires_at
+    if expires_at.tzinfo is None:  # SQLite drops the timezone
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at > _now() + timedelta(minutes=2)
 
 
 async def member_pay(
@@ -187,13 +206,15 @@ async def member_pay(
             Payment.status == PaymentStatus.PENDING,
             Payment.channel == PaymentChannel.CHECKOUT,
         )
+        .order_by(Payment.id.desc())
         .first()
     )
-    if existing and existing.va_account_number:
+    if existing and _still_payable(existing):
         return existing
 
     return await _create_virtual_account_payment(
         db,
+        title=collection.title,
         collection=collection,
         amount=entry.amount_due,
         reference=f"GlassJar-{collection.id}-{entry.id}-{uuid4().hex[:8]}",
@@ -218,6 +239,7 @@ async def public_pay(
     email = payer_email or f"guest-{uuid4().hex[:8]}@GlassJar.app"
     return await _create_virtual_account_payment(
         db,
+        title=collection.title,
         collection=collection,
         amount=collection.amount_per_member,
         reference=f"GlassJar-{collection.id}-guest-{uuid4().hex[:8]}",
@@ -225,6 +247,29 @@ async def public_pay(
         customer_name="Guest",
         payer_email=payer_email,
     )
+
+
+async def start_ticket_payment(db: Session, order: TicketOrder) -> Payment:
+    """Open a virtual account for a reserved ticket order. If the gateway
+    fails for any reason the seats are released straight away."""
+    order_id = order.id
+    event = db.get(Event, order.event_id)
+    try:
+        return await _create_virtual_account_payment(
+            db,
+            title=event.title,
+            ticket_order=order,
+            amount=order.amount,
+            charge_amount=amount_with_fee(order.amount),
+            reference=f"GlassJar-ticket-{order_id}-{uuid4().hex[:8]}",
+            customer_email=order.buyer_email,
+            customer_name=order.buyer_name,
+            payer_email=order.buyer_email,
+        )
+    except Exception:
+        db.rollback()
+        events_service.release_order(db, order_id)
+        raise
 
 
 def total_collected(db: Session, collection_id: int) -> Decimal:
@@ -242,9 +287,13 @@ def _apply_paid(db: Session, payment_id: int, verification: dict) -> bool:
     """Transition a payment to PAID under a row lock. Returns False when it was
     already reconciled. Stages changes only — the caller commits."""
     locked = (
-        db.query(Payment).filter(Payment.id == payment_id).with_for_update().one()
+        db.query(Payment)
+        .filter(Payment.id == payment_id)
+        .populate_existing()
+        .with_for_update()
+        .one()
     )
-    if locked.status == PaymentStatus.PAID:
+    if locked.status in (PaymentStatus.PAID, PaymentStatus.REVERSED):
         return False
 
     locked.status = PaymentStatus.PAID
@@ -256,10 +305,15 @@ def _apply_paid(db: Session, payment_id: int, verification: dict) -> bool:
         entry.status = EntryStatus.PAID
         entry.paid_at = _now()
 
-    collection = db.get(Collection, locked.collection_id)
+    if locked.ticket_order_id is not None:
+        # Ticket money counts towards the event's own balance. It never goes
+        # near a community ledger.
+        events_service.fulfil_paid_order(db, locked.ticket_order_id)
+        return True
+
     ledger.record_credit(
         db,
-        community_id=collection.community_id,
+        community_id=db.get(Collection, locked.collection_id).community_id,
         amount=locked.amount,
         reference_type="payment",
         reference_id=locked.id,
@@ -269,43 +323,52 @@ def _apply_paid(db: Session, payment_id: int, verification: dict) -> bool:
 
 
 async def sync_payment(db: Session, payment: Payment) -> str:
-    """Re-check a payment's status.
-
-    Flutterwave's virtual-account flow doesn't expose a "verify this
-    reference against the gateway right now" endpoint the way Monnify did —
-    confirmation is webhook-driven only (`charge.completed`). This is a
-    best-effort no-op that just re-reads our own record; it exists so the
-    frontend's "sync" retry button still has something to call, but it can't
-    manufacture a confirmation the webhook hasn't delivered yet.
-    """
+    """Ask Paystack directly whether a payment landed, for when the webhook
+    is late or never came."""
     if payment.status == PaymentStatus.PAID:
         return "already_paid"
-    return "not_paid"
+    if payment.status != PaymentStatus.PENDING or payment.channel != PaymentChannel.CHECKOUT:
+        return "not_paid"
+    try:
+        data = await paystack_service.verify_transaction(payment.payment_reference)
+    except PaystackError as e:
+        # A 4xx means Paystack has no such payment; anything else is no answer.
+        return "check_failed" if e.outcome_unknown else "not_paid"
+
+    outcome = _process_charge(db, {**data, "reference": payment.payment_reference})
+    db.commit()
+    return "reconciled" if outcome == "ok" else outcome
 
 
-async def handle_webhook(db: Session, payload: dict, raw_body: bytes) -> str:
-    """Process one Flutterwave webhook delivery exactly once.
+def handle_webhook(db: Session, payload: dict) -> str:
+    """Process one Paystack webhook delivery exactly once.
 
     The WebhookEvent row and whatever state change it causes land in a
     single transaction; a concurrent duplicate delivery loses on the unique
     event key and rolls back cleanly.
     """
-    event_type = payload.get("type", "")
-    data = payload.get("data", {}) or {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        return "ignored"
+    event_type = str(payload.get("event") or "")
+    data = payload["data"]
+    # `data.id` belongs to the charge or transfer, not the delivery: one
+    # transfer sends both transfer.success and transfer.reversed under it.
     event_key = (
-        data.get("id") or payload.get("webhook_id") or f"unkeyed-{uuid4().hex}"
-    )
+        f"paystack:{event_type}:{data['id']}" if data.get("id") else f"unkeyed-{uuid4().hex}"
+    )[:128]
 
     if db.query(WebhookEvent).filter(WebhookEvent.event_key == event_key).first():
         return "duplicate"
 
-    event = WebhookEvent(provider="flutterwave", event_key=event_key, payload=payload)
+    event = WebhookEvent(provider="paystack", event_key=event_key, payload=payload)
     db.add(event)
 
-    if event_type == "charge.completed":
-        outcome = _process_charge_completed(db, data)
-    elif event_type in ("transfer.disburse", "transfer.reversal"):
-        outcome = expenses_service.process_transfer_webhook(db, data)
+    if event_type == "charge.success":
+        outcome = _process_charge(db, data)
+    elif event_type in ("transfer.success", "transfer.failed", "transfer.reversed"):
+        outcome = payouts.process_webhook(
+            db, [expenses_service.PAYOUT, event_payouts.PAYOUT], event_type, data
+        )
     else:
         outcome = "ignored"
 
@@ -318,7 +381,9 @@ async def handle_webhook(db: Session, payload: dict, raw_body: bytes) -> str:
     return outcome
 
 
-def _process_charge_completed(db: Session, data: dict) -> str:
+def _process_charge(db: Session, data: dict) -> str:
+    """Apply a Paystack transaction (from a webhook or a verify call) to our
+    payment. Stages changes only; the caller commits."""
     reference = data.get("reference")
     if not reference:
         return "ignored"
@@ -327,19 +392,16 @@ def _process_charge_completed(db: Session, data: dict) -> str:
     )
     if payment is None:
         return "ignored"
-    if payment.status == PaymentStatus.PAID:
+    if payment.status in (PaymentStatus.PAID, PaymentStatus.REVERSED):
         return "already_paid"
 
-    status = str(data.get("status", "")).lower()
-    if status not in ("succeeded", "success"):
+    if str(data.get("status", "")).lower() != "success":
         return "not_paid"
-
-    amount_paid = Decimal(str(data.get("amount", 0)))
-    if amount_paid < payment.amount:
+    expected = payment.va_amount or payment.amount
+    if data.get("currency", "NGN") != "NGN" or from_kobo(data.get("amount")) < expected:
         return "underpaid"
 
-    _apply_paid(db, payment.id, data)
-    return "ok"
+    return "ok" if _apply_paid(db, payment.id, data) else "already_paid"
 
 
 # ── Manual actions ────────────────────────────────────────────────────────────

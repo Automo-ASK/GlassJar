@@ -14,7 +14,10 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    community_id: Mapped[int] = mapped_column(ForeignKey("communities.id"), index=True)
+    # Null for events, which don't belong to a community.
+    community_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("communities.id"), index=True
+    )
     actor_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
     action: Mapped[str] = mapped_column(String(64))
     entity_type: Mapped[str] = mapped_column(String(64))

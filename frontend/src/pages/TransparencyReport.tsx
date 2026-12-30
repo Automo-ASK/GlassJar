@@ -12,7 +12,7 @@ function fmt(n: number) { return `₦${n.toLocaleString('en-NG')}` }
 function expenseBadge(s: ExpenseStatus): { color: 'yellow' | 'blue' | 'green' | 'red'; label: string } {
   switch (s) {
     case 'pending':       return { color: 'yellow', label: 'Sending…' }
-    case 'awaiting_otp':  return { color: 'blue',   label: 'Needs Code' }
+    case 'awaiting_otp':  return { color: 'blue',   label: 'Needs Approval' }
     case 'paid_out':      return { color: 'green',  label: 'Paid Out' }
     case 'failed':        return { color: 'red',    label: 'Failed' }
   }

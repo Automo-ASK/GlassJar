@@ -1,21 +1,14 @@
 from datetime import datetime, timezone
 from typing import Optional
-from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
 from app.core.errors import ConflictError, InvalidInputError, NotFoundError
 from app.core.money import to_money
-from app.models import Expense, ExpenseStatus, Member
+from app.models import Expense, ExpenseStatus, LedgerEntry, Member
 from app.schemas.expenses import ExpenseCreateIn
-from app.services import audit, ledger
-from app.services.flutterwave import FlutterwaveError, flutterwave_service
-
-SUCCESS_STATUSES = {"SUCCESS", "SUCCESSFUL", "COMPLETED"}
-# Flutterwave transfers start here and only reach a terminal state once the
-# transfer.disburse webhook arrives — there's no synchronous OTP step here
-# the way Monnify had.
-IN_FLIGHT_STATUSES = {"NEW", "PENDING", "PROCESSING"}
+from app.services import audit, ledger, payouts
+from app.services.payouts import PayoutKind
 
 
 def _now() -> datetime:
@@ -37,18 +30,35 @@ def _check_balance(db: Session, expense: Expense) -> None:
         )
 
 
-def _complete_payout(db: Session, actor_user_id: int, expense: Expense, reference: str) -> None:
-    expense.status = ExpenseStatus.PAID_OUT
-    expense.payout_reference = reference
-    expense.paid_out_at = _now()
-    expense.paid_out_by = actor_user_id
+def _was_reversed(db: Session, expense: Expense) -> bool:
+    return (
+        db.query(LedgerEntry.id)
+        .filter(
+            LedgerEntry.reference_type == "expense_reversal",
+            LedgerEntry.reference_id == expense.id,
+        )
+        .first()
+        is not None
+    )
+
+
+def _check_retry(db: Session, expense: Expense) -> None:
+    # The ledger allows one debit per expense, so a returned one is finished.
+    if _was_reversed(db, expense):
+        raise ConflictError(
+            "The bank returned this payout. Create a new expense to send it again"
+        )
+    _check_balance(db, expense)
+
+
+def _record_paid(db: Session, actor_user_id: int, expense: Expense) -> None:
     ledger.record_debit(
         db,
         community_id=expense.community_id,
         amount=expense.amount,
         reference_type="expense",
         reference_id=expense.id,
-        description=f"Expense payout: {expense.title} ({reference})",
+        description=f"Expense payout: {expense.title} ({expense.payout_reference})",
     )
     audit.log(
         db,
@@ -57,56 +67,45 @@ def _complete_payout(db: Session, actor_user_id: int, expense: Expense, referenc
         action="expense_paid_out",
         entity_type="expense",
         entity_id=expense.id,
-        data={"payout_reference": reference, "manual": expense.manual_payout},
+        data={
+            "payout_reference": expense.payout_reference,
+            "manual": expense.manual_payout,
+        },
     )
 
 
-async def _attempt_disbursement(db: Session, actor: Member, expense: Expense) -> Expense:
-    """Fire a Flutterwave transfer for a PENDING or FAILED expense. Leaves
-    the expense PENDING (awaiting the transfer.disburse webhook) on a normal
-    in-flight response, or FAILED if the gateway rejects it outright —
-    create-and-pay never blocks on a gateway hiccup once the expense itself
-    is safely recorded."""
-    reference = f"GlassJar-exp-{expense.id}-{uuid4().hex[:8]}"
-    narration = expense.title[:100]
-    try:
-        result = await flutterwave_service.initiate_transfer(
-            amount=expense.amount,
-            reference=reference,
-            narration=narration,
-            bank_code=expense.destination_bank_code,
-            account_number=expense.destination_account_number,
-        )
-    except FlutterwaveError as e:
-        expense.status = ExpenseStatus.FAILED
-        expense.payout_reference = reference
-        expense.payout_error = e.message[:300]
-        expense.raw_payout_payload = {"error": e.message}
-        db.commit()
-        db.refresh(expense)
-        return expense
+def _record_reversed(db: Session, expense: Expense) -> None:
+    """A payout we had recorded as sent came back: return it to the treasury."""
+    expense.payout_error = (
+        "The bank returned this payout and the money is back in the treasury. "
+        "Create a new expense to send it again."
+    )
+    ledger.record_credit(
+        db,
+        community_id=expense.community_id,
+        amount=expense.amount,
+        reference_type="expense_reversal",
+        reference_id=expense.id,
+        description=f"Payout returned: {expense.title} ({expense.payout_reference})",
+    )
+    audit.log(
+        db,
+        community_id=expense.community_id,
+        actor_user_id=expense.requested_by,
+        action="expense_payout_reversed",
+        entity_type="expense",
+        entity_id=expense.id,
+        data={"payout_reference": expense.payout_reference},
+    )
 
-    flw_status = str(result.get("status", "")).upper()
-    expense.payout_reference = result.get("reference") or reference
-    expense.flw_transfer_id = result.get("id")
-    expense.raw_payout_payload = result
 
-    if flw_status in SUCCESS_STATUSES:
-        expense.payout_error = None
-        _complete_payout(db, actor.user_id, expense, expense.payout_reference)
-    elif flw_status in IN_FLIGHT_STATUSES:
-        expense.status = ExpenseStatus.PENDING
-        expense.payout_error = None
-    else:
-        expense.status = ExpenseStatus.FAILED
-        provider_message = result.get("provider_response", {}).get("message")
-        expense.payout_error = (
-            provider_message or f"Unexpected status from Flutterwave: {flw_status or 'unknown'}"
-        )
-
-    db.commit()
-    db.refresh(expense)
-    return expense
+PAYOUT = PayoutKind(
+    model=Expense,
+    prefix="glassjar-exp-",
+    check_retry=_check_retry,
+    on_paid=_record_paid,
+    on_reversed=_record_reversed,
+)
 
 
 async def create_expense(db: Session, actor: Member, data: ExpenseCreateIn) -> Expense:
@@ -146,48 +145,11 @@ async def create_expense(db: Session, actor: Member, data: ExpenseCreateIn) -> E
         db.refresh(expense)
         return expense
 
-    return await _attempt_disbursement(db, actor, expense)
+    return await payouts.send(db, PAYOUT, actor.user_id, expense)
 
 
 async def retry_payout(db: Session, actor: Member, expense: Expense) -> Expense:
-    if expense.status != ExpenseStatus.FAILED:
-        raise ConflictError("Only a failed payout can be retried")
-    _check_balance(db, expense)
-    return await _attempt_disbursement(db, actor, expense)
-
-
-def process_transfer_webhook(db: Session, data: dict) -> str:
-    """Handle a `transfer.disburse` / `transfer.reversal` webhook — the only
-    way a Flutterwave payout reaches a terminal state after initiation."""
-    reference = data.get("reference")
-    if not reference:
-        return "ignored"
-    expense = (
-        db.query(Expense).filter(Expense.payout_reference == reference).first()
-    )
-    if expense is None:
-        return "ignored"
-    if expense.status == ExpenseStatus.PAID_OUT:
-        return "already_paid"
-
-    flw_status = str(data.get("status", "")).upper()
-    expense.raw_payout_payload = data
-    expense.flw_transfer_id = data.get("id") or expense.flw_transfer_id
-
-    if flw_status in SUCCESS_STATUSES:
-        expense.payout_error = None
-        _complete_payout(db, expense.requested_by, expense, reference)
-    elif flw_status in IN_FLIGHT_STATUSES:
-        return "still_pending"
-    else:
-        expense.status = ExpenseStatus.FAILED
-        provider_message = data.get("provider_response", {}).get("message")
-        expense.payout_error = (
-            provider_message or f"Transfer failed (status: {flw_status or 'unknown'})"
-        )
-
-    db.commit()
-    return "ok"
+    return await payouts.retry(db, PAYOUT, actor.user_id, expense.id)
 
 
 def mark_paid_manually(
@@ -196,12 +158,21 @@ def mark_paid_manually(
     """Fallback for when the automated transfer can't be used (e.g.
     disbursement isn't enabled on this account yet) — the treasurer sent the
     money themselves and is just recording proof of it."""
+    expense = payouts.lock(db, PAYOUT, expense.id)
     if expense.status not in (ExpenseStatus.FAILED, ExpenseStatus.PENDING):
         raise ConflictError("Only a pending or failed expense can be recorded manually")
+    if _was_reversed(db, expense):
+        raise ConflictError(
+            "The bank returned this payout. Create a new expense to record it"
+        )
     _check_balance(db, expense)
     expense.manual_payout = True
     expense.payout_error = None
-    _complete_payout(db, actor.user_id, expense, payout_reference)
+    expense.payout_reference = payout_reference
+    expense.status = ExpenseStatus.PAID_OUT
+    expense.paid_out_at = _now()
+    expense.paid_out_by = actor.user_id
+    _record_paid(db, actor.user_id, expense)
     db.commit()
     db.refresh(expense)
     return expense

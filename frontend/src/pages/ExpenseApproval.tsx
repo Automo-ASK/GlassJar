@@ -14,7 +14,7 @@ function fmt(n: number) { return `₦${n.toLocaleString('en-NG')}` }
 function statusBadge(s: ExpenseStatus): { color: 'yellow' | 'blue' | 'green' | 'red'; label: string } {
   switch (s) {
     case 'pending':       return { color: 'yellow', label: 'Sending…' }
-    case 'awaiting_otp':  return { color: 'blue',   label: 'Sending…' }
+    case 'awaiting_otp':  return { color: 'blue',   label: 'Needs Approval' }
     case 'paid_out':      return { color: 'green',  label: 'Paid Out' }
     case 'failed':        return { color: 'red',    label: 'Transfer Failed' }
   }
@@ -205,10 +205,22 @@ export default function ExpenseApproval() {
       )}
 
       {/* Still sending */}
-      {(expense.status === 'pending' || expense.status === 'awaiting_otp') && (
+      {expense.status === 'pending' && (
         <p className="text-[13px] text-on-surface-variant text-center">
-          Transfer in progress — this updates automatically once Flutterwave confirms it. Refresh in a moment.
+          Transfer in progress. This page updates by itself once Paystack confirms it.
         </p>
+      )}
+
+      {/* Held by Paystack until the account owner approves it */}
+      {expense.status === 'awaiting_otp' && (
+        <div className="border-2 border-black bg-white p-4 flex flex-col gap-3">
+          <p className="text-[13px]">{expense.payout_error}</p>
+          {canManage && (
+            <div>
+              <Button size="sm" variant="white" loading={retrying} onClick={handleRetry}>Check Again</Button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Failed — retry via API or fall back to manual */}

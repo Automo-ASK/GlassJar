@@ -1,13 +1,14 @@
 from tests.conftest import (
+    charge,
     add_roster,
     create_collection,
     create_community,
     get_balance,
     get_entries,
     mark_paid,
+    paystack_webhook,
     register,
 )
-from tests.test_payments import mock_init, mock_verify, post_webhook
 
 
 def setup(client):
@@ -102,7 +103,7 @@ def test_revert_manual_payment_writes_reversing_debit(client):
     assert ledger["total"] == 2  # credit + reversing debit, history preserved
 
 
-def test_revert_gateway_payment_blocked(client, monnify_mock):
+def test_revert_gateway_payment_blocked(client, paystack):
     rep, community, collection, ada = setup(client)
 
     # The public share link no longer produces entry-linked payments (anyone
@@ -116,17 +117,14 @@ def test_revert_gateway_payment_blocked(client, monnify_mock):
         headers=ada_user,
     )
 
-    mock_init(monnify_mock)
     pay = client.post(
         f"/collections/{collection['id']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
         headers=ada_user,
     ).json()
-    mock_verify(monnify_mock)
-    post_webhook(
-        client,
-        {"transactionReference": "MNFY|TX|9", "paymentReference": pay["payment_reference"]},
-    )
+    assert paystack_webhook(
+        client, "charge.success", charge(pay["payment_reference"], pay["va_amount"])
+    ).json()["status"] == "ok"
 
     resp = client.post(
         f"/collections/{collection['id']}/entries/{ada['id']}/revert",

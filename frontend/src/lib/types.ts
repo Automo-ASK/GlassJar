@@ -211,8 +211,7 @@ export interface PublicPayment {
   va_account_number: string | null
   va_bank_name: string | null
   va_expires_at: string | null
-  // The exact amount to transfer — may differ from `amount` due to gateway
-  // fees; sending anything else can get silently bounced by the bank.
+  // The exact amount to transfer; any other amount is rejected.
   va_amount: number | null
 }
 
@@ -244,4 +243,126 @@ export interface CollectionResponses {
 
 export interface ApiError {
   detail: string
+}
+
+// ── Events & ticketing ────────────────────────────────────────────────────────
+
+export type EventStatus = 'active' | 'closed' | 'cancelled'
+export type TicketOrderStatus = 'pending' | 'confirmed' | 'needs_review' | 'refunded' | 'failed'
+
+export interface TicketType {
+  id: number
+  name: string
+  price: number
+  quantity: number
+  sold: number
+  held: number
+  remaining: number
+}
+
+export interface ManagedEvent {
+  id: number
+  title: string
+  organiser_name: string
+  description: string | null
+  venue: string
+  starts_at: string
+  ends_at: string | null
+  capacity: number | null
+  status: EventStatus
+  sales_open: boolean
+  share_token: string
+  created_at: string
+  ticket_types: TicketType[]
+  tickets_sold: number
+  checked_in: number
+  revenue: number
+  balance: number
+  needs_review: number
+}
+
+export interface EventPayout {
+  id: number
+  amount: number
+  status: ExpenseStatus
+  destination_bank_name: string
+  destination_account_number: string
+  destination_account_name: string
+  payout_reference: string | null
+  payout_error: string | null
+  paid_out_at: string | null
+  created_at: string
+}
+
+export interface EventInput {
+  title: string
+  organiser_name: string | null // null: use my own name
+  description: string | null
+  venue: string
+  starts_at: string
+  ends_at: string | null
+  capacity: number | null
+  // `id` is set when editing a type that already exists.
+  ticket_types: { id?: number; name: string; price: number; quantity: number }[]
+}
+
+export interface TicketOrder {
+  id: number
+  order_token: string
+  status: TicketOrderStatus
+  buyer_name: string
+  buyer_email: string
+  buyer_phone: string | null
+  ticket_type_name: string
+  quantity: number
+  amount: number
+  checked_in: number
+  note: string | null
+  created_at: string
+  confirmed_at: string | null
+}
+
+export interface CheckInResult {
+  result: 'admitted' | 'already_used' | 'void' | 'not_found'
+  code: string
+  buyer_name: string | null
+  ticket_type_name: string | null
+  checked_in_at: string | null
+}
+
+export interface PublicEvent {
+  title: string
+  description: string | null
+  organiser_name: string
+  venue: string
+  starts_at: string
+  ends_at: string | null
+  status: EventStatus
+  sales_open: boolean
+  max_per_order: number
+  // totals[n - 1] is what n tickets cost with Paystack's charge included.
+  ticket_types: { id: number; name: string; price: number; remaining: number; totals: number[] }[]
+}
+
+export interface PublicOrder {
+  order_token: string
+  status: TicketOrderStatus
+  hold_expired: boolean
+  hold_expires_at: string | null
+  event_title: string
+  event_status: EventStatus
+  event_share_token: string
+  organiser_name: string
+  venue: string
+  starts_at: string
+  ends_at: string | null
+  ticket_type_name: string
+  quantity: number
+  amount: number
+  buyer_name: string
+  va_account_number: string | null
+  va_bank_name: string | null
+  va_expires_at: string | null
+  va_amount: number | null
+  tickets: { code: string; status: 'valid' | 'void'; checked_in_at: string | null }[]
 }

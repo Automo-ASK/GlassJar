@@ -15,19 +15,19 @@ class PayInitOut(BaseModel):
     payment_reference: str
     # Transfer-to-this-account instructions — replaces the old hosted
     # checkout redirect. checkout_url stays for schema compatibility but is
-    # unused under the Flutterwave virtual-account rail.
+    # unused: payers transfer to a one-time account instead.
     checkout_url: Optional[str] = None
     va_account_number: Optional[str] = None
     va_bank_name: Optional[str] = None
     va_expires_at: Optional[datetime] = None
-    # The exact amount to transfer — may differ from the collection amount
-    # due to gateway fees; sending anything else can get bounced by the bank.
+    # The exact amount to transfer; any other amount is rejected.
     va_amount: Optional[Money] = None
 
 
 class PaymentOut(ORMModel):
     id: int
-    collection_id: int
+    collection_id: Optional[int] = None
+    ticket_order_id: Optional[int] = None
     entry_id: Optional[int] = None
     member_id: Optional[int] = None
     amount: Money

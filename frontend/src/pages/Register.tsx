@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import AuthLayout from '../components/AuthLayout'
 import Input from '../components/ui/Input'
 import Button from '../components/ui/Button'
@@ -8,6 +8,7 @@ import { useAuth } from '../contexts/AuthContext'
 
 export default function Register() {
   const navigate = useNavigate()
+  const { state } = useLocation()
   const { refresh } = useAuth()
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -36,7 +37,7 @@ export default function Register() {
     try {
       await register(fullName.trim(), email.trim().toLowerCase(), password)
       await refresh()
-      navigate('/communities')
+      navigate((state as { from?: string } | null)?.from ?? '/communities')
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not create your account. Please try again.'
       setServerError(
@@ -93,7 +94,7 @@ export default function Register() {
       </form>
       <p className="mt-6 text-center text-[13px] text-on-surface-variant">
         Already have an account?{' '}
-        <Link to="/login" className="font-bold text-primary hover:underline">
+        <Link to="/login" state={state} className="font-bold text-primary hover:underline">
           Sign in
         </Link>
       </p>

@@ -1,183 +1,233 @@
+"""Paying a collection through Paystack: accounts, webhooks, signatures, sync."""
+
 import hashlib
+import hmac
 import json
+import time
+from datetime import datetime, timedelta, timezone
 
-from httpx import Response
+import pytest
+from httpx import ConnectError, Response
 
+from app.config import settings
 from app.database import SessionLocal
 from app.models import Payment
 from tests.conftest import (
     MONNIFY,
+    PAYSTACK,
+    charge,
     create_collection,
     create_community,
     get_balance,
     get_entries,
+    paystack_ok,
+    paystack_webhook,
     register,
 )
 
-CHECKOUT_URL = "https://checkout.monnify.com/test"
 
-
-def mock_init(monnify_mock, tx_ref="MNFY|TX|1"):
-    monnify_mock.post(f"{MONNIFY}/api/v1/merchant/transactions/init-transaction").mock(
-        return_value=Response(
-            200,
-            json={
-                "responseBody": {
-                    "checkoutUrl": CHECKOUT_URL,
-                    "transactionReference": tx_ref,
-                }
-            },
-        )
+def mock_verify(paystack, reference, amount=1000, **extra):
+    paystack.get(f"{PAYSTACK}/transaction/verify/{reference}").mock(
+        return_value=paystack_ok(charge(reference, amount, **extra))
     )
 
 
-def mock_verify(monnify_mock, status="PAID", amount=1000):
-    monnify_mock.get(f"{MONNIFY}/api/v2/merchant/transactions/query").mock(
-        return_value=Response(
-            200,
-            json={"responseBody": {"paymentStatus": status, "amountPaid": amount}},
-        )
-    )
-
-
-def sign(raw: bytes) -> str:
-    return hashlib.sha512(b"test-monnify-secret" + raw).hexdigest()
-
-
-def post_webhook(client, payload, signature=None):
-    raw = json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json"}
-    if signature is not None:
-        headers["monnify-signature"] = signature
-    return client.post("/webhooks/monnify", content=raw, headers=headers)
-
-
-def setup_paying_member(client, monnify_mock):
-    rep = register(client)
-    community = create_community(client, rep)
-    collection = create_collection(client, rep, community["id"], amount=1000)
-    mock_init(monnify_mock)
+def start_payment(client, rep, collection):
     resp = client.post(
         f"/collections/{collection['id']}/pay",
         json={"redirect_url": "http://localhost:3000/payment-return"},
         headers=rep,
     )
     assert resp.status_code == 201, resp.text
-    return rep, community, collection, resp.json()
+    return resp.json()
 
 
-def test_member_pay_creates_checkout(client, monnify_mock):
-    _, _, _, pay = setup_paying_member(client, monnify_mock)
-    assert pay["checkout_url"] == CHECKOUT_URL
-    assert pay["payment_reference"].startswith("GlassJar-")
+def setup_paying_member(client, amount=1000):
+    rep = register(client)
+    community = create_community(client, rep)
+    collection = create_collection(client, rep, community["id"], amount=amount)
+    return rep, community, collection, start_payment(client, rep, collection)
 
 
-def test_pay_reuses_inflight_checkout(client, monnify_mock):
-    rep, _, collection, first = setup_paying_member(client, monnify_mock)
+def test_member_pay_opens_a_bank_account_for_the_exact_amount(client, paystack):
+    _, _, _, pay = setup_paying_member(client, amount=1050.5)
+    assert pay["va_account_number"] == "9912345678"
+    assert pay["va_bank_name"] == "Test MFB"
+    assert pay["va_amount"] == 1050.5
+    request = next(c.request for c in paystack.calls if c.request.url.path == "/charge")
+    assert request.headers["authorization"] == "Bearer sk_test_unit"
+    body = json.loads(request.content)
+    assert body["amount"] == 105050  # kobo
+    assert body["reference"] == pay["payment_reference"]
+    expires = datetime.fromisoformat(
+        body["bank_transfer"]["account_expires_at"].replace("Z", "+00:00")
+    )
+    assert timedelta(minutes=28) < expires - datetime.now(timezone.utc) <= timedelta(minutes=30)
+
+
+def test_pay_reuses_a_live_account_but_not_a_dead_one(client, paystack):
+    rep, _, collection, first = setup_paying_member(client)
+    assert start_payment(client, rep, collection)["payment_reference"] == first["payment_reference"]
+
+    with SessionLocal() as db:
+        db.query(Payment).one().va_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    assert start_payment(client, rep, collection)["payment_reference"] != first["payment_reference"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        Response(400, json={"status": False, "message": "Channel not enabled"}),
+        Response(200, json={"status": True, "data": {"status": "failed"}}),
+        Response(502, text="<html>bad gateway</html>"),
+    ],
+)
+def test_gateway_refusal_is_reported(client, paystack, reply):
+    paystack.post(f"{PAYSTACK}/charge").mock(return_value=reply)
+    rep = register(client)
+    community = create_community(client, rep)
+    collection = create_collection(client, rep, community["id"])
     resp = client.post(
-        f"/collections/{collection['id']}/pay",
-        json={"redirect_url": "http://localhost:3000/payment-return"},
-        headers=rep,
+        f"/collections/{collection['id']}/pay", json={"redirect_url": "x"}, headers=rep
     )
-    assert resp.status_code == 201
-    assert resp.json()["payment_reference"] == first["payment_reference"]
+    assert resp.status_code == 502
+    assert "<html>" not in resp.text
 
 
-def test_webhook_reconciles_payment(client, monnify_mock):
-    rep, community, collection, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock)
+# ── Webhooks ──────────────────────────────────────────────────────────────────
 
-    resp = post_webhook(
-        client,
-        {
-            "transactionReference": "MNFY|TX|1",
-            "paymentReference": pay["payment_reference"],
-        },
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
+def test_webhook_reconciles_payment_once(client, paystack):
+    rep, community, collection, pay = setup_paying_member(client)
+    data = charge(pay["payment_reference"], 1000)
+    assert paystack_webhook(client, "charge.success", data).json()["status"] == "ok"
+    assert paystack_webhook(client, "charge.success", data).json()["status"] == "duplicate"
 
     (entry,) = get_entries(client, rep, collection["id"])
-    assert entry["status"] == "paid"
-    assert entry["paid_at"] is not None
-    assert get_balance(client, rep, community["id"]) == 1000.0
-
+    assert entry["status"] == "paid" and entry["paid_at"] is not None
+    ledger = client.get(f"/communities/{community['id']}/ledger", headers=rep).json()
+    assert ledger["total"] == 1 and ledger["balance"] == 1000.0
     me = client.get(f"/collections/{collection['id']}/payments/me", headers=rep)
     assert me.json()["status"] == "paid"
 
 
-def test_webhook_duplicate_delivery_is_ignored(client, monnify_mock):
-    rep, community, _, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock)
-    payload = {
-        "transactionReference": "MNFY|TX|1",
-        "paymentReference": pay["payment_reference"],
-    }
-    assert post_webhook(client, payload).json()["status"] == "ok"
-    assert post_webhook(client, payload).json()["status"] == "duplicate"
-
-    assert get_balance(client, rep, community["id"]) == 1000.0
-    ledger = client.get(f"/communities/{community['id']}/ledger", headers=rep).json()
-    assert ledger["total"] == 1
-
-
-def test_webhook_eventdata_wrapped_shape(client, monnify_mock):
-    rep, community, collection, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock)
-    resp = post_webhook(
-        client,
-        {
-            "eventType": "SUCCESSFUL_TRANSACTION",
-            "eventData": {
-                "transactionReference": "MNFY|TX|2",
-                "paymentReference": pay["payment_reference"],
-            },
-        },
+@pytest.mark.parametrize(
+    "change",
+    [{"amount": 99999}, {"amount": 1000}, {"currency": "GHS"}, {"status": "failed"}],
+)
+def test_webhook_wrong_money_not_reconciled(client, paystack, change):
+    """amount=1000 is the kobo/naira mix-up: 1,000 kobo is only 10 naira."""
+    rep, community, collection, pay = setup_paying_member(client)
+    data = {**charge(pay["payment_reference"], 1000), **change}
+    assert paystack_webhook(client, "charge.success", data).json()["status"] in (
+        "underpaid", "not_paid",
     )
-    assert resp.json()["status"] == "ok"
-    (entry,) = get_entries(client, rep, collection["id"])
-    assert entry["status"] == "paid"
-
-
-def test_webhook_bad_signature_rejected(client, monnify_mock):
-    _, _, _, pay = setup_paying_member(client, monnify_mock)
-    resp = post_webhook(
-        client,
-        {"transactionReference": "MNFY|TX|1", "paymentReference": pay["payment_reference"]},
-        signature="deadbeef",
-    )
-    assert resp.status_code == 400
-
-
-def test_webhook_valid_signature_accepted(client, monnify_mock):
-    _, _, _, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock)
-    payload = {
-        "transactionReference": "MNFY|TX|1",
-        "paymentReference": pay["payment_reference"],
-    }
-    raw = json.dumps(payload).encode()
-    resp = client.post(
-        "/webhooks/monnify",
-        content=raw,
-        headers={"Content-Type": "application/json", "monnify-signature": sign(raw)},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
-
-
-def test_webhook_underpaid_not_reconciled(client, monnify_mock):
-    rep, community, collection, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock, amount=500)
-    resp = post_webhook(
-        client,
-        {"transactionReference": "MNFY|TX|1", "paymentReference": pay["payment_reference"]},
-    )
-    assert resp.json()["status"] == "not_paid"
     (entry,) = get_entries(client, rep, collection["id"])
     assert entry["status"] == "pending"
     assert get_balance(client, rep, community["id"]) == 0.0
 
+
+def test_webhook_ignores_what_it_does_not_know(client, paystack):
+    assert paystack_webhook(client, "charge.success", charge("nope", 5)).json()["status"] == "ignored"
+    assert paystack_webhook(
+        client, "bank.transfer.rejected", {"bank_transfer": {"amount": "3"}}
+    ).json()["status"] == "ignored"
+    assert paystack_webhook(client, "charge.success", None).json()["status"] == "ignored"
+
+
+def test_webhook_signatures(client, paystack, monkeypatch):
+    rep, community, _, pay = setup_paying_member(client)
+    raw = json.dumps(
+        {"event": "charge.success", "data": charge(pay["payment_reference"], 1000)}
+    ).encode()
+
+    def mac(key, body=raw):
+        return hmac.new(key.encode(), body, hashlib.sha512).hexdigest()
+
+    def signed(key, age=0):
+        t = str(int(time.time()) - age)
+        return f"t={t},v1=whk_1:{mac(key, t.encode() + b'.' + raw)}"
+
+    def send(**headers):
+        headers = {k.replace("_", "-"): v for k, v in headers.items()}
+        return client.post("/webhooks/paystack", content=raw, headers=headers).status_code
+
+    good_old = mac("sk_test_unit")
+    assert send() == 400
+    assert send(x_paystack_signature="deadbeef") == 400
+    assert send(x_paystack_signature=mac("")) == 400
+    # New header before its secret is configured: nothing to check it against.
+    assert send(paystack_signature=signed("whsec_1")) == 400
+
+    monkeypatch.setattr(settings, "paystack_webhook_secret", "whsec_1")
+    assert send(paystack_signature=signed("wrong"), x_paystack_signature=good_old) == 400
+    assert send(paystack_signature=signed("whsec_1", age=3600)) == 400
+    assert send(paystack_signature="t=1,t=2,v1=a:b") == 400
+    assert get_balance(client, rep, community["id"]) == 0.0
+    assert send(paystack_signature=signed("whsec_1")) == 200
+    assert get_balance(client, rep, community["id"]) == 1000.0
+    assert send(x_paystack_signature=good_old) == 200
+
+    # With no keys at all, a signature made with an empty key must not pass.
+    monkeypatch.setattr(settings, "paystack_webhook_secret", "")
+    monkeypatch.setattr(settings, "paystack_secret_key", "")
+    assert send(x_paystack_signature=mac("")) == 400
+
+
+# ── Sync ──────────────────────────────────────────────────────────────────────
+
+def test_admin_sync_reconciles(client, paystack):
+    rep, community, _, pay = setup_paying_member(client)
+    with SessionLocal() as db:
+        payment_id = db.query(Payment.id).scalar()
+
+    def sync():
+        return client.post(f"/payments/{payment_id}/sync", headers=rep).json()["status"]
+
+    route = paystack.get(f"{PAYSTACK}/transaction/verify/{pay['payment_reference']}")
+    route.mock(side_effect=ConnectError("no route"))
+    assert sync() == "check_failed"
+    route.mock(return_value=Response(400, json={"status": False, "message": "not found"}))
+    assert sync() == "not_paid"
+    mock_verify(paystack, pay["payment_reference"])
+    assert sync() == "reconciled"
+    assert sync() == "already_paid"
+    assert get_balance(client, rep, community["id"]) == 1000.0
+
+
+# ── Banks ─────────────────────────────────────────────────────────────────────
+
+def test_bank_list_and_account_lookup(client, paystack, monkeypatch):
+    from app.routers import meta
+
+    monkeypatch.setattr(meta, "_banks_cache", {"at": None, "data": None})
+    rep = register(client)
+    banks = paystack.get(url__startswith=f"{PAYSTACK}/bank?")
+    banks.mock(return_value=Response(500, text="down"))
+    assert client.get("/meta/banks", headers=rep).status_code == 502
+    banks.mock(
+        return_value=paystack_ok(
+            [
+                {"code": "057", "name": "Zenith Bank", "active": True},
+                {"code": "044", "name": "Access Bank", "active": True},
+                {"code": "044", "name": "Access Bank (Diamond)", "active": True},
+                {"code": "030", "name": "Heritage Bank", "active": False},
+            ]
+        )
+    )
+    assert client.get("/meta/banks", headers=rep).json() == [
+        {"code": "044", "name": "Access Bank"},
+        {"code": "057", "name": "Zenith Bank"},
+    ]
+    lookup = paystack.get(url__startswith=f"{PAYSTACK}/bank/resolve")
+    lookup.mock(return_value=paystack_ok({"account_number": "0022728151", "account_name": "WES GIBBONS"}))
+    url = "/meta/banks/resolve?account_number=0022728151&bank_code=057"
+    assert client.get(url, headers=rep).json()["account_name"] == "WES GIBBONS"
+    lookup.mock(return_value=Response(422, json={"status": False, "message": "Could not resolve account name"}))
+    assert client.get(url, headers=rep).status_code == 502
+
+
+# ── Community reserved accounts (Monnify) ─────────────────────────────────────
 
 def _mock_reserved_account(monnify_mock, account_number="1234567890", bank_name="Wema Bank", status="ACTIVE"):
     monnify_mock.post(f"{MONNIFY}/api/v2/bank-transfer/reserved-accounts").mock(
@@ -222,44 +272,3 @@ def test_reserved_account_creation_failure_does_not_block_community(client, monn
     resp = client.post(f"/communities/{community['id']}/reserved-account", headers=rep)
     assert resp.status_code == 201, resp.text
     assert resp.json()["status"] == "active"
-
-
-def test_reserved_account_direct_transfer_credits_ledger(client, monnify_mock):
-    _mock_reserved_account(monnify_mock)
-    rep = register(client)
-    community = create_community(client, rep)
-    assert community["reserved_account"]["account_number"] == "1234567890"
-
-    resp = post_webhook(
-        client,
-        {
-            "transactionReference": "MNFY|RT|1",
-            "amountPaid": 5000,
-            "product": {
-                "reference": f"GlassJar-comm-{community['id']}",
-                "type": "RESERVED_ACCOUNT",
-            },
-        },
-    )
-    assert resp.json()["status"] == "reserved_account_credit_recorded"
-    assert get_balance(client, rep, community["id"]) == 5000.0
-
-
-def test_admin_sync_reconciles(client, monnify_mock):
-    rep, _, _, pay = setup_paying_member(client, monnify_mock)
-    mock_verify(monnify_mock)
-
-    with SessionLocal() as db:
-        payment_id = (
-            db.query(Payment)
-            .filter(Payment.payment_reference == pay["payment_reference"])
-            .one()
-            .id
-        )
-
-    resp = client.post(f"/payments/{payment_id}/sync", headers=rep)
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "reconciled"
-
-    resp = client.post(f"/payments/{payment_id}/sync", headers=rep)
-    assert resp.json()["status"] == "already_paid"
